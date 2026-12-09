@@ -1,0 +1,47 @@
+# DevOps-01A: when a v* tag is pushed, run the tests, build the bridge for
+# Home Assistant (x86-64, a static musl binary, as upstream builds it) and
+# publish it as a release. addon/Dockerfile downloads that release and checks
+# it against its SHA-256 before using it. Upstream's workflows are removed on
+# this branch: they publish to wez's container registry.
+name: Release (DevOps-01A)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test --all
+      - name: Install cross
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: cross
+      - name: Build (x86-64, static musl)
+        run: ./scripts/build-cross.sh linux/amd64
+      - name: Package
+        run: |
+          mkdir pkg
+          cp docker-target/linux/amd64/govee AmazonRootCA1.pem pkg/
+          cp -r assets pkg/
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf govee2mqtt-amd64.tar.gz -C pkg .
+          sha256sum govee2mqtt-amd64.tar.gz | tee govee2mqtt-amd64.tar.gz.sha256
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            govee2mqtt-amd64.tar.gz govee2mqtt-amd64.tar.gz.sha256 \
+            --title "$GITHUB_REF_NAME" \
+            --notes "govee2mqtt for the DevOps-01A Home Assistant add-on (x86-64). SHA-256: $(cut -d' ' -f1 govee2mqtt-amd64.tar.gz.sha256)"

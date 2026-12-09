@@ -1,12 +1,16 @@
-name: Govee to MQTT Bridge
-image: ghcr.io/wez/govee2mqtt-{arch}
-version: "2026.03.25-ab9deb66"
-slug: govee2mqtt
-description: Control Govee Devices
-url: https://github.com/wez/govee2mqtt
+# DevOps-01A copy of the Govee to MQTT Bridge add-on (see DEVOPS-01A.md).
+# Differences from upstream: its own name and slug (so it installs next to
+# the official add-on), no prebuilt image (Home Assistant builds it from
+# addon/Dockerfile, which downloads this repository's release), amd64 only.
+name: Govee to MQTT Bridge (DevOps-01A fix)
+version: "2026.12.09-fix1"
+slug: govee2mqtt_devops01a
+description: >-
+  Control Govee Devices. govee2mqtt with the fix for Govee's 8 Dec 2026 group
+  change (wez/govee2mqtt PR 761).
+url: https://github.com/DevOps-01A/govee2mqtt
 arch:
   - amd64
-  - aarch64
 init: false
 startup: services
 services:
@@ -15,8 +19,6 @@ services:
 apparmor: true
 
 webui: http://[HOST]:[PORT:8056]/assets/index.html
-#ingress: true
-#ingress_port: 8056
 
 # Host network access is required for LAN discovery
 host_network: true
