@@ -5,7 +5,7 @@ ARG BUILD_VERSION
 # The bridge program, built by .github/workflows/devops-01a-release.yml for
 # the release v<add-on version>, and checked against that release's SHA-256
 # before use. Update GOVEE_SHA256 with each release (DEVOPS-01A.md).
-ARG GOVEE_SHA256=7374ac5193b30d937d6ca07af8aea46910526db3f88037f55fbdac12524eb502
+ARG GOVEE_SHA256=9c78dc26ff13360e90007dd96c389f4d81c130e80668d1b375d82196a2c41262
 RUN set -eux; \
     curl -fsSL -o /tmp/govee2mqtt.tar.gz \
       "https://github.com/DevOps-01A/govee2mqtt/releases/download/v${BUILD_VERSION}/govee2mqtt-amd64.tar.gz"; \
