@@ -22,6 +22,8 @@ const HALF_DAY: Duration = Duration::from_secs(3600 * 12);
 const ONE_DAY: Duration = Duration::from_secs(86400);
 const ONE_WEEK: Duration = Duration::from_secs(86400 * 7);
 const FIFTEEN_MINS: Duration = Duration::from_secs(60 * 15);
+/// DevOps-01A: the shortest gap between requests for an emailed code.
+pub const CODE_REQUEST_GAP: Duration = Duration::from_secs(60 * 5);
 
 /// Some data is not meant for human eyes except in very unusual circumstances.
 #[derive(Deserialize, Serialize, Clone)]
@@ -75,6 +77,49 @@ struct GoveeApiStatus {
 
 fn govee_api_status(body: &[u8]) -> Option<GoveeApiStatus> {
     serde_json::from_slice(body).ok()
+}
+
+// DevOps-01A: our sign-in errors contain one of these phrases. The response
+// cache keeps errors as text, so callers recognise them by these words.
+pub const NEEDS_2FA_CODE: &str = "Govee wants a verification code";
+pub const LOGIN_REJECTED: &str = "Govee rejected the sign-in";
+
+/// True when Govee wants an emailed verification code before this client
+/// may sign in, and none was configured.
+pub fn is_2fa_code_needed(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains(NEEDS_2FA_CODE)
+}
+
+/// True when Govee refused the sign-in itself (wrong details, a code is
+/// needed, or the code was wrong), as opposed to a network or server fault.
+/// Retrying won't help until the settings change, and repeated failed
+/// sign-ins can get the account locked for 24 hours.
+pub fn is_login_rejected(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains(NEEDS_2FA_CODE) || text.contains(LOGIN_REJECTED)
+}
+
+/// The error text for a sign-in Govee refused with its own status.
+fn login_refusal_text(refusal: &GoveeApiStatus, code_configured: bool) -> String {
+    let GoveeApiStatus { status, message } = refusal;
+    match status {
+        454 if code_configured => format!(
+            "{LOGIN_REJECTED}: Govee didn't accept the verification code in \
+             govee_2fa_code (status 454); it may be wrong or expired. Clear \
+             govee_2fa_code and restart to have Govee email a new code."
+        ),
+        454 => format!("{NEEDS_2FA_CODE} before this bridge may sign in (status 454)."),
+        455 => format!(
+            "{LOGIN_REJECTED}: the verification code in govee_2fa_code is wrong \
+             or has expired (status 455). Clear govee_2fa_code and restart to \
+             have Govee email a new code."
+        ),
+        400..=499 => format!(
+            "{LOGIN_REJECTED} (status {status}): {message}. Check govee_email \
+             and govee_password."
+        ),
+        _ => format!("Govee login failed with status {status}: {message}"),
+    }
 }
 
 pub fn ms_timestamp() -> String {
@@ -200,40 +245,46 @@ impl GoveeUndocumentedApi {
         }
     }
 
-    fn login_request_body(&self) -> JsonValue {
+    fn login_request_body(&self, code: Option<&str>) -> JsonValue {
         let mut body = json!({
             "email": self.email,
             "password": self.password,
             "client": &self.client_id,
         });
 
-        if let Some(code) = &self.two_fa_code {
+        if let Some(code) = code {
             body["code"] = json!(code);
         }
 
         body
     }
 
-    async fn request_2fa_code(&self) -> anyhow::Result<()> {
+    /// Ask Govee to email a verification code to the account's address.
+    /// At most once per CODE_REQUEST_GAP (remembered across restarts), so a
+    /// restart loop can't flood the inbox. Returns true if a code was asked
+    /// for now, false if one was already asked for within that gap.
+    pub async fn request_2fa_code(&self) -> anyhow::Result<bool> {
         let cache_key = format!("2fa-verification-request-{}", self.client_id);
+        let mut requested_now = false;
         let _: String = cache_get(
             CacheGetOptions {
                 topic: "undoc-api",
                 key: &cache_key,
-                soft_ttl: FIFTEEN_MINS,
-                hard_ttl: FIFTEEN_MINS,
+                soft_ttl: CODE_REQUEST_GAP,
+                hard_ttl: CODE_REQUEST_GAP,
                 negative_ttl: Duration::from_secs(10),
                 allow_stale: false,
             },
             async {
-                log::info!("Requesting a Govee 2FA verification code");
+                log::info!("Asking Govee to email a verification code");
                 self.request_2fa_code_impl().await?;
+                requested_now = true;
                 Ok(CacheComputeResult::Value(ms_timestamp()))
             },
         )
         .await?;
 
-        Ok(())
+        Ok(requested_now)
     }
 
     async fn request_2fa_code_impl(&self) -> anyhow::Result<()> {
@@ -335,7 +386,12 @@ impl GoveeUndocumentedApi {
         crate::cache::invalidate_key("undoc-api", "account-info").ok();
     }
 
-    async fn login_account_impl(&self) -> anyhow::Result<CacheComputeResult<LoginAccountResponse>> {
+    /// One sign-in request to Govee's v2 login. Returns the account, or
+    /// Govee's own status and message when it refuses.
+    async fn post_login(
+        &self,
+        code: Option<&str>,
+    ) -> anyhow::Result<Result<LoginAccountResponse, GoveeApiStatus>> {
         let response = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?
@@ -349,7 +405,7 @@ impl GoveeUndocumentedApi {
             .header("iotVersion", "0")
             .header("timestamp", ms_timestamp())
             .header("User-Agent", user_agent())
-            .json(&self.login_request_body())
+            .json(&self.login_request_body(code))
             .send()
             .await?;
 
@@ -364,40 +420,8 @@ impl GoveeUndocumentedApi {
         })?;
 
         if let Some(api_status) = govee_api_status(&body_bytes) {
-            match api_status.status {
-                200 => {}
-                454 if self.two_fa_code.is_some() => {
-                    anyhow::bail!(
-                        "Govee rejected the configured 2FA verification code. \
-                         Request a new code, update GOVEE_2FA_CODE or the \
-                         Home Assistant add-on govee_2fa_code option, and restart."
-                    );
-                }
-                454 => {
-                    self.request_2fa_code().await?;
-                    anyhow::bail!(
-                        "Govee account requires 2FA verification. A verification \
-                         code was requested from Govee. Set GOVEE_2FA_CODE or the \
-                         Home Assistant add-on govee_2fa_code option to the emailed \
-                         code and restart within about 15 minutes."
-                    );
-                }
-                455 => {
-                    anyhow::bail!(
-                        "Govee rejected the configured 2FA verification code as \
-                         incorrect or expired. Request a new code, update \
-                         GOVEE_2FA_CODE or the Home Assistant add-on \
-                         govee_2fa_code option, and restart."
-                    );
-                }
-                _ => {
-                    anyhow::bail!(
-                        "Govee login failed with status {}: {}. Response body: {}",
-                        api_status.status,
-                        api_status.message,
-                        String::from_utf8_lossy(&body_bytes)
-                    );
-                }
+            if api_status.status != 200 {
+                return Ok(Err(api_status));
             }
         }
 
@@ -418,15 +442,37 @@ impl GoveeUndocumentedApi {
             status: u64,
         }
 
-        let resp: Response = serde_json::from_slice(&body_bytes).with_context(|| {
-            format!(
-                "parsing {url} login response: {}",
-                String::from_utf8_lossy(&body_bytes)
-            )
-        })?;
+        // DevOps-01A: a successful reply holds tokens, so it isn't quoted
+        // in the error if it can't be parsed.
+        let resp: Response = serde_json::from_slice(&body_bytes)
+            .with_context(|| format!("parsing {url} login response"))?;
 
-        let ttl = Duration::from_secs(resp.client.token_expire_cycle as u64);
-        Ok(CacheComputeResult::WithTtl(resp.client, ttl))
+        Ok(Ok(resp.client))
+    }
+
+    async fn login_account_impl(&self) -> anyhow::Result<CacheComputeResult<LoginAccountResponse>> {
+        // DevOps-01A: sign in without the code first. Once Govee trusts this
+        // client ID it doesn't ask again, and a code left in the settings
+        // after the first sign-in will have expired. Only if Govee asks
+        // (status 454) is the configured code sent.
+        let mut outcome = self.post_login(None).await?;
+        let needs_code = matches!(&outcome, Err(refusal) if refusal.status == 454);
+        if needs_code {
+            if let Some(code) = &self.two_fa_code {
+                log::info!("Govee wants a verification code; signing in with govee_2fa_code");
+                outcome = self.post_login(Some(code)).await?;
+            }
+        }
+
+        let client = match outcome {
+            Ok(client) => client,
+            Err(refusal) => {
+                anyhow::bail!(login_refusal_text(&refusal, self.two_fa_code.is_some()))
+            }
+        };
+
+        let ttl = Duration::from_secs(client.token_expire_cycle as u64);
+        Ok(CacheComputeResult::WithTtl(client, ttl))
     }
 
     pub async fn login_account_cached(&self) -> anyhow::Result<LoginAccountResponse> {
@@ -1135,7 +1181,7 @@ mod test {
     #[test]
     fn login_request_body_omits_missing_2fa_code() {
         let client = GoveeUndocumentedApi::new("user@example.com", "secret");
-        let body = client.login_request_body();
+        let body = client.login_request_body(None);
 
         assert_eq!(body["email"], "user@example.com");
         assert_eq!(body["password"], "secret");
@@ -1150,9 +1196,48 @@ mod test {
             "secret",
             Some(" 123456 ".to_string()),
         );
-        let body = client.login_request_body();
+        let body = client.login_request_body(client.two_fa_code.as_deref());
 
         assert_eq!(body["code"], "123456");
+    }
+
+    fn refusal(status: u64, message: &str) -> GoveeApiStatus {
+        GoveeApiStatus {
+            status,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn login_refusals_are_classified() {
+        // The cache hands errors back as text, so classify via a round trip.
+        let as_cached = |text: String| anyhow::anyhow!("{}", text);
+
+        let needs = as_cached(login_refusal_text(&refusal(454, ""), false));
+        assert!(is_2fa_code_needed(&needs));
+        assert!(is_login_rejected(&needs));
+
+        let bad_code = as_cached(login_refusal_text(&refusal(454, ""), true));
+        assert!(!is_2fa_code_needed(&bad_code));
+        assert!(is_login_rejected(&bad_code));
+
+        let wrong_code = as_cached(login_refusal_text(&refusal(455, ""), true));
+        assert!(!is_2fa_code_needed(&wrong_code));
+        assert!(is_login_rejected(&wrong_code));
+
+        let wrong_password = as_cached(login_refusal_text(
+            &refusal(400, "Incorrect user name or password"),
+            false,
+        ));
+        assert!(!is_2fa_code_needed(&wrong_password));
+        assert!(is_login_rejected(&wrong_password));
+        assert!(format!("{wrong_password:#}").contains("Incorrect user name or password"));
+
+        let server_fault = as_cached(login_refusal_text(&refusal(500, "oops"), false));
+        assert!(!is_login_rejected(&server_fault));
+
+        let network = anyhow::anyhow!("error sending request for url");
+        assert!(!is_login_rejected(&network));
     }
 
     #[test]

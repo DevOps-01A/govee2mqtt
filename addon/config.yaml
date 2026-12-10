@@ -3,11 +3,11 @@
 # the official add-on), no prebuilt image (Home Assistant builds it from
 # addon/Dockerfile, which downloads this repository's release), amd64 only.
 name: Govee to MQTT Bridge (DevOps-01A fix)
-version: "2026.12.09-fix1"
+version: "2026.12.10-fix2"
 slug: govee2mqtt_devops01a
 description: >-
   Control Govee Devices. govee2mqtt with the fix for Govee's 8 Dec 2026 group
-  change (wez/govee2mqtt PR 761).
+  change (wez/govee2mqtt PR 761) and Govee's emailed-code sign-in (PR 652).
 url: https://github.com/DevOps-01A/govee2mqtt
 arch:
   - amd64
@@ -35,7 +35,7 @@ schema:
   temperature_scale: "str?"
   govee_email: "str?"
   govee_password: "password?"
-  govee_2fa_code: "password?"
+  govee_2fa_code: "str?"
   govee_api_key: "password?"
   mqtt_host: "str?"
   mqtt_port: "int?"

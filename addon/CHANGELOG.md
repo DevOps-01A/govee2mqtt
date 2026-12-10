@@ -1,3 +1,13 @@
+## 2026.12.10-fix2 (DevOps-01A)
+
+- Signs in to the Govee account with Govee's current sign-in, including the
+  emailed verification code (wez/govee2mqtt PR 652, new `govee_2fa_code`
+  setting). Without it, email and password sign-in fails with status 454.
+- If the Govee account can't be used at startup, the bridge carries on with
+  polling instead of stopping, so Home Assistant doesn't restart it in a loop
+  that keeps signing in and risks a 24-hour account lock.
+- Stops re-signing in after Govee refuses a sign-in, until the add-on restarts.
+
 ## 2026.12.09-fix1 (DevOps-01A)
 
 - Fix for Govee returning `"msg": null` for group scene lists (wez/govee2mqtt PR 761). See DEVOPS-01A.md.

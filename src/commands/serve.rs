@@ -5,7 +5,9 @@ use crate::service::hass::spawn_hass_integration;
 use crate::service::http::run_http_server;
 use crate::service::iot::start_iot_client;
 use crate::service::state::StateHandle;
-use crate::undoc_api::GoveeUndocumentedApi;
+use crate::undoc_api::{
+    is_2fa_code_needed, is_login_rejected, GoveeUndocumentedApi, CODE_REQUEST_GAP,
+};
 use crate::version_info::govee_version;
 use crate::UndocApiArguments;
 use anyhow::Context;
@@ -158,6 +160,39 @@ async fn enumerate_devices_via_undo_api(
     Ok(())
 }
 
+/// DevOps-01A: explain why the Govee account couldn't be used at startup,
+/// and ask Govee to email a verification code if that's what it wants.
+async fn report_undoc_startup_failure(client: &GoveeUndocumentedApi, err: &anyhow::Error) {
+    if is_2fa_code_needed(err) {
+        match client.request_2fa_code().await {
+            Ok(true) => log::error!(
+                "Govee wants a verification code before this bridge may sign in to the \
+                 Govee account. Govee has just emailed a 4-digit code to the account's \
+                 email address. Enter it in the add-on's govee_2fa_code setting and \
+                 restart the add-on within about 15 minutes."
+            ),
+            Ok(false) => log::error!(
+                "Govee wants a verification code before this bridge may sign in to the \
+                 Govee account. A code was already emailed in the last {} minutes (check \
+                 spam too). Enter it in the add-on's govee_2fa_code setting and restart \
+                 the add-on.",
+                CODE_REQUEST_GAP.as_secs() / 60
+            ),
+            Err(code_err) => log::error!(
+                "Govee wants a verification code before this bridge may sign in to the \
+                 Govee account, but asking Govee to email one failed: {code_err:#}"
+            ),
+        }
+    } else {
+        log::error!("Couldn't use the Govee account: {err:#}");
+    }
+    log::warn!(
+        "Carrying on without the Govee account: device states update by polling \
+         every {} minutes rather than live. Restart the add-on to try again.",
+        POLL_INTERVAL.num_minutes()
+    );
+}
+
 const ISSUE_76_EXPLANATION: &str = "Startup cannot automatically continue because entity names\n\
     could become inconsistent especially across frequent similar\n\
     intermittent issues if/as they occur on an ongoing basis.\n\
@@ -203,35 +238,52 @@ impl ServeCommand {
             });
         }
         if let Ok(client) = args.undoc_args.api_client() {
-            if let Err(err) = enumerate_devices_via_undo_api(
+            // DevOps-01A: if the Govee account can't be used at startup,
+            // carry on without it (states then update by polling, as with no
+            // account configured) instead of stopping. Stopping made Home
+            // Assistant's watchdog restart the bridge every few seconds, and
+            // each restart signed in again, which risks Govee locking the
+            // account for 24 hours. Entity IDs come from device IDs, not
+            // account data, so they don't change either way.
+            match enumerate_devices_via_undo_api(
                 state.clone(),
                 Some(client.clone()),
                 &args.undoc_args,
             )
             .await
             {
-                anyhow::bail!(
-                    "Error during initial undoc API discovery: {err:#}\n{ISSUE_76_EXPLANATION}"
-                );
-            }
+                Ok(()) => {
+                    // only record the client after we've completed the
+                    // initial undoc disco attempt
+                    state.set_undoc_client(client).await;
 
-            // only record the client after we've completed the
-            // initial undoc disco attempt
-            state.set_undoc_client(client).await;
-
-            // spawn periodic discovery task
-            let state = state.clone();
-            let args = args.undoc_args.clone();
-            tokio::spawn(async move {
-                loop {
-                    sleep(Duration::from_secs(600)).await;
-                    if let Err(err) =
-                        enumerate_devices_via_undo_api(state.clone(), None, &args).await
-                    {
-                        log::error!("Error during periodic undoc API discovery: {err:#}");
-                    }
+                    // spawn periodic discovery task
+                    let state = state.clone();
+                    let args = args.undoc_args.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            sleep(Duration::from_secs(600)).await;
+                            if let Err(err) =
+                                enumerate_devices_via_undo_api(state.clone(), None, &args).await
+                            {
+                                if is_login_rejected(&err) {
+                                    // DevOps-01A: don't keep signing in and
+                                    // failing; that's what gets accounts locked.
+                                    log::error!(
+                                        "Govee refused a fresh sign-in to the Govee account: \
+                                         {err:#}. Stopping account refreshes until the \
+                                         add-on is restarted. Live updates carry on while \
+                                         the current connection lasts."
+                                    );
+                                    break;
+                                }
+                                log::error!("Error during periodic undoc API discovery: {err:#}");
+                            }
+                        }
+                    });
                 }
-            });
+                Err(err) => report_undoc_startup_failure(&client, &err).await,
+            }
         }
 
         // Now start LAN discovery
