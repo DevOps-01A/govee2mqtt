@@ -451,17 +451,18 @@ impl GoveeUndocumentedApi {
     }
 
     async fn login_account_impl(&self) -> anyhow::Result<CacheComputeResult<LoginAccountResponse>> {
-        // DevOps-01A: sign in without the code first. Once Govee trusts this
-        // client ID it doesn't ask again, and a code left in the settings
-        // after the first sign-in will have expired. Only if Govee asks
-        // (status 454) is the configured code sent.
-        let mut outcome = self.post_login(None).await?;
-        let needs_code = matches!(&outcome, Err(refusal) if refusal.status == 454);
-        if needs_code {
-            if let Some(code) = &self.two_fa_code {
-                log::info!("Govee wants a verification code; signing in with govee_2fa_code");
-                outcome = self.post_login(Some(code)).await?;
-            }
+        // DevOps-01A: send the configured code, as Govee's app does. Once
+        // Govee trusts this client ID it stops asking, and a code left in
+        // the settings will have expired by the next sign-in, so if Govee
+        // refuses a sign-in that carried a code (454 or 455), try once more
+        // without it.
+        let code = self.two_fa_code.as_deref();
+        let mut outcome = self.post_login(code).await?;
+        let code_refused =
+            matches!(&outcome, Err(refusal) if refusal.status == 454 || refusal.status == 455);
+        if code.is_some() && code_refused {
+            log::info!("Govee refused the sign-in with govee_2fa_code; trying without it");
+            outcome = self.post_login(None).await?;
         }
 
         let client = match outcome {

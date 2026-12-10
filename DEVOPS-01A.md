@@ -32,8 +32,9 @@ next 15-minute poll. Upstream reports: wez/govee2mqtt#682, fix PR #652.
   unchanged: Govee's v2 login, the newer app version, and the emailed
   verification code (`govee_2fa_code` setting, `GOVEE_2FA_CODE`). On top of
   it (our commit):
-  - the bridge signs in without the code first and sends the code only when
-    Govee asks, so a code left in the settings doesn't break later sign-ins;
+  - if Govee refuses a sign-in that carried the code, the bridge tries once
+    more without it, so a code left in the settings (expired by then) doesn't
+    break later sign-ins;
   - asking Govee to email a code happens only at startup, at most once every
     5 minutes;
   - if the Govee account can't be used at startup, the bridge carries on
